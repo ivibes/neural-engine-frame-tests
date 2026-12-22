@@ -1,0 +1,422 @@
+--- a/docs/FG_NEURAL_ENGINE.md
++++ b/docs/FG_NEURAL_ENGINE.md
+@@ -0,0 +1,26 @@
++# Frame generation on the Neural Engine (optional)
++
++The accelerated FG path spends about four fifths of its GPU time in two blocks of plain 3x3 convolutions at a fixed 640x368 extent (launches 57-69 and 72-83). This backend runs those two blocks on the Apple Neural Engine. The GPU keeps everything else, including the warp between the blocks and the full-resolution composition.
++
++It is off by default, applies to the accelerated mode only, and never replaces the reference mode.
++
++## Use
++
++```sh
++python3 scripts/build-netal-fg-ane-models.py --model /path/to/model-buffers --output /new/folder
++export NSFG_ANE_MODELS=/new/folder
++```
++
++The script needs coremltools 9 and NumPy. It checks every buffer against `src/fg_runtime/runtime-inputs.json` and writes two compiled Core ML models. They contain the user's own model data, so keep them local. `--synthetic` builds the same models with random weights for tests without a model.
++
++The log prints `nsfg_ane: frame-generation convolutions on the Neural Engine` once. If a model is missing or does not load, or a prediction fails, the runtime says so and uses the Metal path from the next frame on.
++
++## How it works
++
++1. The GPU rearranges the block's input into planar order in an IOSurface and signals a shared event.
++2. The event's listener runs the Core ML prediction on that memory and signals back.
++3. The same command buffer waits for that signal, unpacks the result and continues.
++
++While the command buffer waits, the GPU can run work from other queues. **Encode FG on its own command queue.** On the queue that also renders the next frame, the wait would block it and the total would get longer, not shorter.
++
++Core ML decides where a model runs. `MLComputeUnitsCPUAndNeuralEngine` excludes the GPU but cannot force the Neural Engine. On the tested Mac `MLComputePlan` places every operation of both blocks on the Neural Engine.
+--- a/scripts/build-netal-fg-ane-models.py
++++ b/scripts/build-netal-fg-ane-models.py
+@@ -0,0 +1,134 @@
++#!/usr/bin/env python3
++"""Build the two Core ML models of the optional Neural Engine backend from locally supplied FG model buffers.
++
++    python3 scripts/build-netal-fg-ane-models.py --model /path/to/model-buffers --output /new/folder
++
++Needs macOS with Xcode, coremltools 9 and NumPy (Python 3.12 was used). The output holds a converted copy of the
++model buffers: keep it local, exactly like the buffers themselves. --synthetic uses random weights and needs no model.
++Layer sizes, weight order and arithmetic follow src/fg_conv/custom_*_wq.metal and guarded_block.inc.
++"""
++import argparse
++import hashlib
++import json
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++import numpy as np
++
++HALF = np.float16
++# Buffer number of the weights and the bias of each layer, output channels, input channels (stored width when padded).
++PRE, CONV0, CONV1 = (106, 108, 32, 10, 16), (110, 112, 32, 32, 32), (114, 116, 64, 32, 32)
++BODY0, BOTTOM0, PLANES0 = 118, (150, 152, 96, 64, 64), (154, 156, 8, 32, 32)
++B1_CONV0, B1_CONV1 = (158, 160, 16, 18, 18), (162, 164, 32, 16, 16)
++BODY1, BOTTOM1, PLANES1 = 166, (198, 200, 48, 32, 32), (202, 204, 8, 16, 16)
++
++
++class Model:
++    def __init__(self, folder, inputs):
++        self.folder, self.random = folder, np.random.default_rng(0) if folder is None else None
++        if folder is not None:
++            expected = json.loads(inputs.read_text())['model']
++            for number in range(106, 206, 2):
++                name = f'default-token-{number:06d}.bin'
++                path = folder / name
++                if path.is_symlink() or not path.is_file():
++                    sys.exit(f'missing model buffer {path}')
++                if hashlib.sha256(path.read_bytes()).hexdigest() != expected[name]['sha256']:
++                    sys.exit(f'{name} does not match src/fg_runtime/runtime-inputs.json')
++
++    def read(self, number, count):
++        if self.random is not None:
++            return (self.random.standard_normal(count) * 0.05).astype(HALF)
++        data = np.fromfile(self.folder / f'default-token-{number:06d}.bin', HALF)
++        if data.size != count:
++            sys.exit(f'buffer {number}: {data.size} values, expected {count}')
++        return data
++
++    def layer(self, spec):
++        """3x3 weights as (out, in, y, x) and the bias. The buffers keep 8x8 matrix fragments per SIMD lane."""
++        weight, bias, out, channels, stored = spec
++        data, result = self.read(weight, out * stored * 9), np.zeros((out, channels, 3, 3), HALF)
++        if spec is B1_CONV0:   # the one layer stored row by row
++            return data.reshape(out, 9, channels).transpose(0, 2, 1).reshape(out, channels, 3, 3), self.read(bias, out)
++        tile_stride = stored // 16 * 128
++        for tile in range(9):
++            for i in range(channels):
++                k = i % 16
++                for o in range(out):
++                    lane, fragment = (o % 8) * 4 + (k % 8) // 2, (2 if k >= 8 else 0) + (k & 1)
++                    at = (o // 8) * 9 * tile_stride + tile * tile_stride + (i // 16) * 128 + (64 if fragment >= 2 else 0) + lane * 2 + (fragment & 1)
++                    result[o, i, tile // 3, tile % 3] = data[at]
++        return result, self.read(bias, out)
++
++
++def programs(model):
++    import coremltools as ct
++    from coremltools.converters.mil import Builder as mb
++    from coremltools.converters.mil.mil import types
++
++    conv = lambda x, weight, bias: mb.conv(x=x, weight=weight, bias=bias, pad=[1] * 4, pad_type='custom')
++    leaky = lambda x: mb.leaky_relu(x=x, alpha=HALF(0.01))
++    clamp = lambda x: mb.clip(x=x, alpha=HALF(-6), beta=HALF(6))
++    pool = lambda x: mb.avg_pool(x=x, kernel_sizes=[2, 2], strides=[2, 2], pad_type='valid')
++    double = lambda x: mb.upsample_bilinear(x=x, scale_factor_height=2, scale_factor_width=2, align_corners=False)
++    layer = lambda x, spec: clamp(leaky(conv(x, *model.layer(spec))))
++
++    def body(x, first, channels):   # eight layers, a skip over every second pair
++        for i in range(0, 8, 2):
++            skip = x
++            x = layer(x, (first + 4 * i, first + 4 * i + 2, channels, channels, channels))
++            x = mb.add(x=layer(x, (first + 4 * i + 4, first + 4 * i + 6, channels, channels, channels)), y=skip)
++        return x
++
++    def planes(x, spec):   # one shared layer; plane a gives channels 0-3, b channel 4, c channels 5-7
++        weight, bias = model.layer(spec)
++        a, b, c = mb.split(x=x, num_splits=3, axis=1)
++        return [conv(a, weight[:4], bias[:4]), clamp(conv(b, weight[4:5], bias[4:5])), clamp(conv(c, weight[5:], bias[5:]))]
++
++    tensor = lambda channels, height, width: mb.TensorSpec(shape=(1, channels, height, width), dtype=types.fp16)
++
++    @mb.program(input_specs=[tensor(10, 368, 640)], opset_version=ct.target.iOS18)
++    def block0(x):
++        x = body(pool(layer(pool(layer(pool(layer(x, PRE)), CONV0)), CONV1)), BODY0, 64)
++        a, b, c = mb.split(x=leaky(conv(double(x), *model.layer(BOTTOM0))), num_splits=3, axis=1)
++        return mb.concat(values=planes(double(mb.concat(values=[a, clamp(b), clamp(c)], axis=1)), PLANES0), axis=1, name='y')
++
++    @mb.program(input_specs=[tensor(18, 368, 640), tensor(8, 184, 320)], opset_version=ct.target.iOS18)
++    def block1(x, s):
++        x = body(pool(layer(pool(layer(x, B1_CONV0)), B1_CONV1)), BODY1, 32)
++        x = mb.concat(values=planes(double(leaky(conv(double(x), *model.layer(BOTTOM1)))), PLANES1), axis=1)
++        gain = np.array([2, 2, 2, 2, 1, 1, 1, 1], HALF).reshape(1, 8, 1, 1)
++        return mb.add(x=x, y=mb.mul(x=double(s), y=gain), name='y')
++
++    for name, program in (('fg-block0', block0), ('fg-block1', block1)):
++        yield name, ct.convert(program, convert_to='mlprogram', compute_precision=ct.precision.FLOAT16, minimum_deployment_target=ct.target.iOS18,
++                               compute_units=ct.ComputeUnit.CPU_AND_NE, skip_model_load=True)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    source = parser.add_mutually_exclusive_group(required=True)
++    source.add_argument('--model', type=Path)
++    source.add_argument('--synthetic', action='store_true')
++    parser.add_argument('--output', type=Path, required=True)
++    args = parser.parse_args()
++    if args.output.exists():
++        parser.error('the output folder must not exist')
++    root = Path(__file__).resolve().parents[1]
++    model = Model(args.model, root / 'src/fg_runtime/runtime-inputs.json')
++    args.output.parent.mkdir(parents=True, exist_ok=True)
++    with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
++        stage = Path(work) / 'stage'
++        stage.mkdir()
++        for name, converted in programs(model):
++            package = Path(work) / f'{name}.mlpackage'
++            converted.save(str(package))
++            subprocess.run(['xcrun', 'coremlcompiler', 'compile', package, stage], check=True, stdout=subprocess.DEVNULL)
++        stage.rename(args.output)
++    print(f'wrote {args.output}. Set NSFG_ANE_MODELS to this folder.')
++
++
++if __name__ == '__main__':
++    main()
+--- a/src/fg_ane/fg_ane.inc
++++ b/src/fg_ane/fg_ane.inc
+@@ -0,0 +1,209 @@
++// Optional Apple Neural Engine backend for the two convolution blocks of frame generation (launches 57-69 and 72-83).
++// Off unless NSFG_ANE_MODELS names a folder made by scripts/build-netal-fg-ane-models.py. Accelerated mode only.
++// Included once, by guarded_block.inc.
++//
++// The GPU writes a block's input into an IOSurface, signals a shared event and waits. The event's listener runs the
++// Core ML prediction on the same memory and signals back. Nothing is copied by the CPU. While this command buffer
++// waits, the GPU is free to run other queues, which is where the saving comes from: give FG a queue of its own.
++#pragma once
++#import <CoreML/CoreML.h>
++#import <CoreVideo/CoreVideo.h>
++#import <IOSurface/IOSurface.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <stdexcept>
++
++// The runtime ships as a static library. This makes whatever links it pick up the frameworks used here.
++asm(".linker_option \"-framework\", \"CoreML\"");
++asm(".linker_option \"-framework\", \"CoreVideo\"");
++asm(".linker_option \"-framework\", \"IOSurface\"");
++
++namespace nsfg_ane {
++namespace {
++constexpr int kSlots = 2;
++
++struct Surface {
++  CVPixelBufferRef pixels = nullptr;
++  id<MTLBuffer> buffer = nil;
++  MLMultiArray* array = nil;
++  std::uint32_t row = 0;   // halves from one row to the next
++};
++struct Slot {
++  Surface in0, out0, in1, out1;
++  id<MLFeatureProvider> features0 = nil, features1 = nil;
++  MLPredictionOptions *options0 = nil, *options1 = nil;
++};
++
++Slot g_slots[kSlots];
++MLModel *g_block0 = nil, *g_block1 = nil;
++id<MTLSharedEvent> g_event = nil;
++MTLSharedEventListener* g_listener = nil;
++id<MTLComputePipelineState> g_to_planar = nil, g_to_packed = nil, g_split = nil;
++__weak id<MTLCommandBuffer> g_command = nil;
++std::uint64_t g_value = 0;
++unsigned g_frame = 0;
++std::atomic<bool> g_ready{false};
++std::atomic<std::uint64_t> g_failures{0};
++
++const char* const kShaders = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++struct Shape { uint width, height, channels, row; };
++kernel void to_planar(device const half* in [[buffer(0)]], device half* out [[buffer(1)]], constant Shape& s [[buffer(2)]],
++                      uint2 p [[thread_position_in_grid]]) {
++  const uint at = (p.y * s.width + p.x) * s.channels;
++  for (uint c = 0; c < s.channels; ++c) out[(c * s.height + p.y) * s.row + p.x] = in[at + c];
++}
++kernel void to_packed(device const half* in [[buffer(0)]], device half* out [[buffer(1)]], constant Shape& s [[buffer(2)]],
++                      uint2 p [[thread_position_in_grid]]) {
++  const uint at = (p.y * s.width + p.x) * s.channels;
++  for (uint c = 0; c < s.channels; ++c) out[at + c] = in[(c * s.height + p.y) * s.row + p.x];
++}
++kernel void split_planes(device const half* in [[buffer(0)]], device half* a [[buffer(1)]], constant Shape& s [[buffer(2)]],
++                         device half* b [[buffer(3)]], device half* c3 [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
++  const uint at = p.y * s.width + p.x;
++  half v[8];
++  for (uint c = 0; c < 8; ++c) v[c] = in[(c * s.height + p.y) * s.row + p.x];
++  for (uint c = 0; c < 4; ++c) a[at * 4 + c] = v[c];
++  b[at] = v[4];
++  for (uint c = 0; c < 3; ++c) c3[at * 3 + c] = v[5 + c];
++}
++)MSL";
++
++Surface MakeSurface(id<MTLDevice> device, int channels, int height, int width) {
++  Surface s;
++  NSDictionary* attributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferBytesPerRowAlignmentKey : @64};
++  if (CVPixelBufferCreate(nullptr, width, static_cast<size_t>(channels) * height, kCVPixelFormatType_OneComponent16Half,
++                          (__bridge CFDictionaryRef)attributes, &s.pixels) != kCVReturnSuccess)
++    throw std::runtime_error("surface allocation");
++  IOSurfaceRef surface = CVPixelBufferGetIOSurface(s.pixels);
++  s.row = static_cast<std::uint32_t>(IOSurfaceGetBytesPerRow(surface) / 2);
++  const size_t page = NSPageSize(), bytes = (IOSurfaceGetAllocSize(surface) + page - 1) / page * page;
++  s.buffer = [device newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(surface) length:bytes options:MTLResourceStorageModeShared deallocator:nil];
++  s.array = [[MLMultiArray alloc] initWithPixelBuffer:s.pixels shape:@[ @1, @(channels), @(height), @(width) ]];
++  if (s.buffer == nil || s.array == nil) throw std::runtime_error("shared memory");
++  return s;
++}
++
++void Convert(id<MTLCommandBuffer> command, id<MTLComputePipelineState> pipeline, id<MTLBuffer> in, NSUInteger in_offset, id<MTLBuffer> out,
++             NSUInteger out_offset, std::uint32_t width, std::uint32_t height, std::uint32_t channels, std::uint32_t row,
++             id<MTLBuffer> b = nil, id<MTLBuffer> c = nil) {
++  const std::uint32_t shape[4] = {width, height, channels, row};
++  id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++  [encoder setComputePipelineState:pipeline];
++  [encoder setBuffer:in offset:in_offset atIndex:0];
++  [encoder setBuffer:out offset:out_offset atIndex:1];
++  [encoder setBytes:shape length:sizeof(shape) atIndex:2];
++  if (b != nil) [encoder setBuffer:b offset:out_offset atIndex:3];
++  if (c != nil) [encoder setBuffer:c offset:out_offset atIndex:4];
++  [encoder dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++  [encoder endEncoding];
++}
++
++void Predict(id<MTLCommandBuffer> command, MLModel* model, id<MLFeatureProvider> features, MLPredictionOptions* options) {
++  const std::uint64_t go = ++g_value, done = ++g_value;
++  [command encodeSignalEvent:g_event value:go];
++  [g_event notifyListener:g_listener atValue:go block:^(id<MTLSharedEvent> event, std::uint64_t) {
++    @autoreleasepool {
++      // A command buffer that was never committed leaves its listener behind. A later frame's value then wakes it.
++      if (event.signaledValue != go) return;
++      NSError* error = nil;
++      if ([model predictionFromFeatures:features options:options error:&error] == nil && g_failures++ == 0) {
++        g_ready = false;   // this frame shows stale planes once; every later frame uses the Metal path
++        std::fprintf(stderr, "nsfg_ane: prediction failed, back to the GPU path (%s)\n", error.localizedDescription.UTF8String ?: "?");
++      }
++      event.signaledValue = done;   // always, or the GPU would wait until its timeout
++    }
++  }];
++  [command encodeWaitForEvent:g_event value:done];
++}
++
++void Load(id<MTLDevice> device, const char* folder) {
++  NSError* error = nil;
++  NSURL* root = [NSURL fileURLWithPath:@(folder) isDirectory:YES];
++  MLModelConfiguration* configuration = [MLModelConfiguration new];
++  configuration.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
++  auto model = [&](NSString* name) {
++    MLModel* m = [MLModel modelWithContentsOfURL:[root URLByAppendingPathComponent:name] configuration:configuration error:&error];
++    if (m == nil) throw std::runtime_error(error.localizedDescription.UTF8String ?: "model");
++    return m;
++  };
++  g_block0 = model(@"fg-block0.mlmodelc");
++  g_block1 = model(@"fg-block1.mlmodelc");
++  id<MTLLibrary> library = [device newLibraryWithSource:@(kShaders) options:nil error:&error];
++  auto pipeline = [&](NSString* name) {
++    id<MTLFunction> function = [library newFunctionWithName:name];
++    id<MTLComputePipelineState> p = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
++    if (p == nil) throw std::runtime_error("conversion shader");
++    return p;
++  };
++  g_to_planar = pipeline(@"to_planar");
++  g_to_packed = pipeline(@"to_packed");
++  g_split = pipeline(@"split_planes");
++  for (Slot& s : g_slots) {
++    s.in0 = MakeSurface(device, 10, 368, 640);
++    s.out0 = MakeSurface(device, 8, 184, 320);
++    s.in1 = MakeSurface(device, 18, 368, 640);
++    s.out1 = MakeSurface(device, 8, 368, 640);
++    s.features0 = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : s.in0.array} error:&error];
++    s.features1 = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : s.in1.array, @"s" : s.out0.array} error:&error];
++    s.options0 = [MLPredictionOptions new];
++    s.options0.outputBackings = @{@"y" : s.out0.array};
++    s.options1 = [MLPredictionOptions new];
++    s.options1.outputBackings = @{@"y" : s.out1.array};
++    for (int warm = 0; warm < 2; ++warm)
++      if ([g_block0 predictionFromFeatures:s.features0 options:s.options0 error:&error] == nil ||
++          [g_block1 predictionFromFeatures:s.features1 options:s.options1 error:&error] == nil)
++        throw std::runtime_error(error.localizedDescription.UTF8String ?: "warm-up");
++  }
++  g_event = [device newSharedEvent];
++  g_listener = [[MTLSharedEventListener alloc]
++      initWithDispatchQueue:dispatch_queue_create("netal.fg.ane", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))];
++  if (g_event == nil || g_listener == nil) throw std::runtime_error("shared event");
++}
++}  // namespace
++
++// True once both models are loaded and warm. False keeps the Metal path.
++bool Ready(id<MTLDevice> device) {
++  static std::once_flag once;
++  std::call_once(once, [&] {
++    const char* folder = std::getenv("NSFG_ANE_MODELS");
++    if (folder == nullptr || *folder == 0) return;
++    @autoreleasepool {
++      try {
++        Load(device, folder);
++        g_ready = true;
++        std::fprintf(stderr, "nsfg_ane: frame-generation convolutions on the Neural Engine\n");
++      } catch (const std::exception& error) {
++        std::fprintf(stderr, "nsfg_ane: unavailable, GPU path kept (%s)\n", error.what());
++      }
++    }
++  });
++  return g_ready;
++}
++
++// The caller's own command buffer when the runtime encodes through its Metal 4 shim.
++void SetCommand(id<MTLCommandBuffer> command) { g_command = command; }
++
++// l56 (640x368x10) -> l69 planes a, b and c (320x184 with 4, 1 and 3 channels).
++void EncodeBlock0(id<MTLCommandBuffer> command, id<MTLBuffer> l56, NSUInteger offset, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c) {
++  id<MTLCommandBuffer> real = g_command ?: command;
++  Slot& s = g_slots[++g_frame % kSlots];
++  Convert(real, g_to_planar, l56, offset, s.in0.buffer, 0, 640, 368, 10, s.in0.row);
++  Predict(real, g_block0, s.features0, s.options0);
++  Convert(real, g_split, s.out0.buffer, 0, a, offset, 320, 184, 8, s.out0.row, b, c);
++}
++
++// l71 (640x368x18) and the block 0 output of the same frame -> l83 (640x368x8), skip connection included.
++void EncodeBlock1(id<MTLCommandBuffer> command, id<MTLBuffer> l71, NSUInteger offset, id<MTLBuffer> l83) {
++  id<MTLCommandBuffer> real = g_command ?: command;
++  Slot& s = g_slots[g_frame % kSlots];
++  Convert(real, g_to_planar, l71, offset, s.in1.buffer, 0, 640, 368, 18, s.in1.row);
++  Predict(real, g_block1, s.features1, s.options1);
++  Convert(real, g_to_packed, s.out1.buffer, 0, l83, offset, 640, 368, 8, s.out1.row);
++}
++}  // namespace nsfg_ane
+--- a/src/fg_connected_l20_l87/guarded_block.inc
++++ b/src/fg_connected_l20_l87/guarded_block.inc
+@@ -8,6 +8,7 @@
+ #include <unordered_map>
+ #include <cstring>
+ #include <cstdlib>
++#include "../fg_ane/fg_ane.inc"
+ namespace nsfg_guarded {
+ struct GB { id<MTLBuffer> buf; NSUInteger off; };
+ struct Scratch { id<MTLBuffer> flag, rs, ra, fa, s2, p2, a2, list, cnt, ind, list2, cnt2, ind2, done, done2; std::size_t n; };
+@@ -269,6 +270,14 @@
+       for (int i = 0; i < 8; ++i) { ResetOne(blit, sC2[i]); ResetOne(blit, sB1c2[i]); }
+       [blit endEncoding]; }
+     Enc en{cmd}; en.timing = &timing; timing.used = 0; timing.names.clear(); const NSUInteger Z = 0;
++    // Optional Neural Engine backend: the GPU keeps the upsample and the warp between the two blocks.
++    if (BlockHW() && nsfg_ane::Ready(device)) {
++      nsfg_ane::EncodeBlock0(cmd, l56, G, l69a, l69b, l69c);
++      Dispatch(en, up3, {{l69a, G}, {l69b, G}, {l69c, G}, {l70a, G}, {l70b, G}, {l70c, G}}, MTLSizeMake(640, 368, 3), MTLSizeMake(16, 8, 1));
++      Dispatch(en, central, {{l71, G}, {linear_a, G}, {linear_b, G}, {linear_mask, G}, {l70a, G}, {l70b, G}, {l70c, G}, {central_params, Z}}, MTLSizeMake(640, 368, 1), MTLSizeMake(16, 16, 1));
++      nsfg_ane::EncodeBlock1(cmd, l71, G, l83);
++      return;
++    }
+     Pooled(en, sPre, preB, preP1, preP2, prePool, {w[0], G}, {b[0], G}, {l56, G}, inter57, {l57, G}, 640, 368, 32, wqPre);
+     Pooled(en, sC0, c0B, c0P1, c0P2, c0Pool, {w[1], G}, {b[1], G}, {l57, G}, inter58, {l58, G}, 320, 184, 32, wqC0);
+     Pooled(en, sC1, c1B, c1P1, c1P2, c1Pool, {w[2], G}, {b[2], G}, {l58, G}, inter59, {b0in[0], G}, 160, 92, 64, wqC1);
+--- a/src/fg_runtime/fg_runtime.mm
++++ b/src/fg_runtime/fg_runtime.mm
+@@ -28,6 +28,8 @@
+ #include "../fg_production_contract_l3_l87/contract.h"
+ #include "../fg_production_contract_l3_l87/macos_live_handoff.h"
+ 
++namespace nsfg_ane { void SetCommand(id<MTLCommandBuffer> command); }   // src/fg_ane/fg_ane.inc
++
+ int FgRuntimeFullTailMain(int argc, const char* argv[]);
+ 
+ namespace {
+@@ -184,6 +186,7 @@
+     if (command_buffer == nullptr) return Fail(NSFG_STATUS_INVALID_ARGUMENT, "missing MTL4 command buffer");
+     if (audit_enabled_ || profiling_enabled_)
+       return Fail(NSFG_STATUS_INVALID_ARGUMENT, "Metal 4 frames cannot audit or profile");
++    nsfg_ane::SetCommand((__bridge id<MTLCommandBuffer>)command_buffer);
+     NSFGMetal4ShimBeginFrame(queue_, (__bridge id)command_buffer);
+     const auto status = Evaluate(frame, result);
+     NSFGMetal4ShimEndFrame(queue_);
